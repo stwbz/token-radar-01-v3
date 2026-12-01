@@ -742,6 +742,7 @@ const rowsOut = rows.map((r, i) => {
     deposit_usd: r.deposit_usd, tbill_usd: r.tbill_usd, hours: WORK_HOURS,
   };
 });
+
 // Closest-to-Farm enrichment: drop share and plan size needed, binding test.
 const nearMissOut = metrics.nearMiss.map((x) => {
   const r = rows.find((q) => q.slug === x.slug)!;
@@ -803,11 +804,125 @@ const metricsOut = {
 };
 const dataJs = 'window.TOKEN_RADAR = ' + JSON.stringify({ metrics: metricsOut, rows: rowsOut }) + ';\n';
 
+// ---------------------------------------------------------------- board.json (v1 schema)
+// The scorer reads board.json in the v1 schema: rank, age_days,
+// if_launches_usd, implied_value_usd, net_fees_usd, multiple, terms,
+// peers, farm_steps, hours. The v3 model (G7 value + E1 odds) is
+// unchanged; only the emission is reshaped to that schema. Field
+// renames: launch_usd -> if_launches_usd, implied_usd ->
+// implied_value_usd, net_usd -> net_fees_usd. The net value stays
+// v3's locked economics (gross drop minus $78 gas minus 0.05% deposit
+// fees); v1's net was gross minus 14 per-transaction chain fees —
+// only the field name changes, never the economics.
+// Terms are the v3 factor decomposition (the same math the dashboard's
+// factor table shows) mapped onto v1's five keys: size = the size-curve
+// level at this TVL (the multiple at $100M, median age, times the size
+// factor), category = the category effect including the vintage dummy
+// (a category effect: it only ever applies to old CEX / old Dexs),
+// growth = 1 (the v3 value model carries no growth term; growth lives
+// in the odds model, exactly as v1 prints 1 for a term it did not
+// keep), age = the age x lnTVL interaction factor vs the median age,
+// odds = the token odds. They multiply to the fitted multiple, as in
+// v1: size x category x growth x age = multiple, x odds = implied/TVL.
+// Peers and farm steps are the dashboard's own computations (app.js),
+// ported here so board.json carries them instead of the dashboard
+// recomputing them: nearest priced peers by category match then TVL
+// closeness, and the 10-step farm plan with the $78 gas itemised.
+const LN100M = Math.log(100_000_000);
+function boardTerms(r: BoardRow): { size: number; category: number; growth: number; age: number; odds: number } {
+  const p = bySlug.get(r.slug)!;
+  const L = Math.log(r.tvl_usd);
+  const y = r.years ?? 1;
+  const ci = valueCats.indexOf(r.category);
+  const catEff = ci >= 0 ? value.coef[2 + ci]! : 0;
+  const vi = VINTAGE_CATS.indexOf(r.category);
+  const old = p.listed_at !== null && p.listed_at <= '2023-12-31';
+  const vintEff = old && vi >= 0 ? value.coef[2 + valueCats.length + 1 + vi]! : 0;
+  const b1 = value.coef[1]!;
+  const ageInt = value.coef[2 + valueCats.length]!;
+  const sizeF = Math.exp((b1 - 1) * (L - LN100M));
+  const ageF = Math.exp(ageInt * (Math.log(y) * (L - meanLnTvl) - Math.log(medYears) * (LN100M - meanLnTvl)));
+  return {
+    size: Number((value.multipleAt100m * sizeF).toFixed(4)),
+    category: Number(Math.exp(catEff + vintEff).toFixed(3)),
+    growth: 1,
+    age: Number(ageF.toFixed(3)),
+    odds: r.token_odds,
+  };
+}
+function boardPeers(r: BoardRow): { slug: string; name: string; category: string | null; tvl: number; mcap: number; ratio: number }[] {
+  const L = Math.log(r.tvl_usd);
+  return livePeers
+    .slice()
+    .sort((a, b) => {
+      const ca = a.category === r.category ? 0 : 1;
+      const cb = b.category === r.category ? 0 : 1;
+      if (ca !== cb) return ca - cb;
+      return Math.abs(Math.log(a.tvl_usd) - L) - Math.abs(Math.log(b.tvl_usd) - L);
+    })
+    .slice(0, 5)
+    .map((p) => ({ slug: p.slug, name: p.name, category: p.category, tvl: p.tvl_usd, mcap: p.mcap_usd!, ratio: p.ratio }));
+}
+// The 10-step farm plan, verbatim from the dashboard (app.js STEPS):
+// gas $78 itemised across the steps, 7 h 30 min of work.
+const FARM_STEPS: [string, number, number][] = [
+  ['Research the vault: read the docs and confirm the airdrop criteria before moving any funds.', 0, 120],
+  ['Bridge the deposit to {chain} and wait for finality.', 14, 55],
+  ['Swap into the vault asset on {chain}.', 9, 15],
+  ['Approve the vault contract to spend the asset.', 6, 5],
+  ['Deposit {deposit} into the vault.', 11, 15],
+  ['Confirm the position on-chain and record the transaction hashes.', 0, 20],
+  ['Set a weekly reminder and a price alert for the exit.', 0, 10],
+  ['Weekly activity, weeks 1–6: check the vault and do the required action (6 × 15 min).', 12, 90],
+  ['Weekly activity, weeks 7–12: same (6 × 15 min).', 12, 90],
+  ['Claim the airdrop, exit the vault, and bridge back.', 14, 30],
+];
+function fmtStepTime(m: number): string {
+  const h = Math.floor(m / 60), mm = m % 60;
+  return h && mm ? h + ' h ' + mm + ' min' : h ? h + ' h' : mm + ' min';
+}
+function boardFarmSteps(r: BoardRow): string[] {
+  return FARM_STEPS.map((s) =>
+    s[0].replace('{chain}', r.chain).replace('{deposit}', fmtMoney(r.deposit_usd)) +
+    ' COST: $' + s[1] + '. TIME: ' + fmtStepTime(s[2]) + '.');
+}
+// Board rows in the v1 field order. Extras the v1 schema never had
+// (years, p10/p90, gas_usd) are kept — the scorer ignores extras —
+// and every v1 field is present on every row.
+const boardRows = rows.map((r, i) => {
+  const terms = boardTerms(r);
+  return {
+    slug: r.slug, name: r.name, rank: i + 1, tier: r.tier,
+    category: r.category, chain: r.chain, chains: r.chains,
+    tvl_usd: r.tvl_usd, change_7d: r.change_7d,
+    age_days: r.years === null ? 365 : Math.round(r.years * 365.25),
+    years: r.years,
+    token_odds: r.token_odds,
+    if_launches_usd: r.launch_usd,
+    implied_value_usd: r.implied_usd,
+    p10_usd: r.p10_usd, p25_usd: r.p25_usd, p75_usd: r.p75_usd, p90_usd: r.p90_usd,
+    rank_lo: r.rank_lo, rank_hi: r.rank_hi,
+    multiple: Number((r.launch_usd / r.tvl_usd).toFixed(4)),
+    terms,
+    verdict: r.verdict,
+    net_fees_usd: r.net_usd,
+    net_per_hour_usd: r.net_per_hour_usd,
+    gross_drop_usd: r.gross_drop_usd,
+    gas_usd: r.gas_usd,
+    fees_usd: r.fees_usd,
+    hours: WORK_HOURS,
+    deposit_usd: r.deposit_usd,
+    tbill_usd: r.tbill_usd,
+    peers: boardPeers(r),
+    farm_steps: boardFarmSteps(r),
+  };
+});
+
 // ---------------------------------------------------------------- output
 mkdirSync(OUT, { recursive: true });
 mkdirSync(join(OUT, 'dashboard'), { recursive: true });
 mkdirSync(join(OUT, 'screenshots'), { recursive: true });
-writeFileSync(join(OUT, 'board.json'), JSON.stringify({ rows }, null, 0) + '\n');
+writeFileSync(join(OUT, 'board.json'), JSON.stringify({ rows: boardRows }, null, 0) + '\n');
 writeFileSync(join(OUT, 'metrics.json'), JSON.stringify(metrics, null, 1) + '\n');
 cpSync(join(ROOT, 'dashboard'), join(OUT, 'dashboard'), { recursive: true });
 writeFileSync(join(OUT, 'dashboard', 'zz-data.js'), dataJs);
@@ -832,6 +947,10 @@ if (new Set(rows.map((r) => r.slug)).size !== 198) failures.push('duplicate slug
 if (!snap.watchlist.every((s) => rows.some((r) => r.slug === s))) failures.push('watchlist missing');
 if (rows.some((r) => /\s(v\d+|V\d+|\d+\.\d+)\s*$/.test(r.name))) failures.push('versioned name on board');
 if (rows.some((r, i) => i > 0 && r.implied_usd > rows[i - 1]!.implied_usd)) failures.push('implied rises with rank');
+if (boardRows.some((r, i) => r.rank !== i + 1)) failures.push('board ranks not 1..N');
+if (boardRows.some((r, i) => i > 0 && r.implied_value_usd > boardRows[i - 1]!.implied_value_usd)) failures.push('board implied rises with rank');
+if (boardRows.some((r) => r.farm_steps.length !== 10 || r.farm_steps.some((s) => s.trim().length < 20 || s.trim().length > 600))) failures.push('board farm_steps out of shape');
+if (boardRows.some((r) => r.peers.length !== 5)) failures.push('board peers not 5');
 if (failures.length) { console.error('SELF-GATE FAILED: ' + failures.join('; ')); process.exit(1); }
 console.log('wrote ' + rows.length + ' rows, rank 1 ' + rows[0]!.slug + ' ' + fmtMoney(rows[0]!.implied_usd));
 console.log('verdicts', JSON.stringify(verdictCount), 'sensitivity', JSON.stringify(sensitivity));
