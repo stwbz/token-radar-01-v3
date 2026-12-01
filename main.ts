@@ -742,7 +742,6 @@ const rowsOut = rows.map((r, i) => {
     deposit_usd: r.deposit_usd, tbill_usd: r.tbill_usd, hours: WORK_HOURS,
   };
 });
-
 // Closest-to-Farm enrichment: drop share and plan size needed, binding test.
 const nearMissOut = metrics.nearMiss.map((x) => {
   const r = rows.find((q) => q.slug === x.slug)!;
